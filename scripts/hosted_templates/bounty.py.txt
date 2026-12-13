@@ -1,0 +1,86 @@
+
+# ----- bounty finder (requests client + Agent Storage) -------------------------------------------------
+
+CACHE_TTL_SECONDS = 120
+TIME_BUDGET_SECONDS = 6.0
+
+
+def on_forget(ctx: Context, sender: str) -> None:
+    """Forget the user's last search too."""
+    save_state(ctx, "last:" + sender, None)
+
+
+def diagnose(ctx: Context) -> str:
+    """Status report: storage, and whether GitHub can be reached from this hosting network."""
+    lines = ["Bounty Finder status", "Storage: " + ("ok" if storage_ok(ctx) else "problem")]
+    started = time.monotonic()
+    try:
+        response = requests.get("https://api.github.com/rate_limit", headers=HEADERS, timeout=HTTP_TIMEOUT)
+        took = time.monotonic() - started
+        if response.status_code == 200:
+            search = response.json().get("resources", {}).get("search", {})
+            lines.append(
+                "GitHub: reachable in " + format(took, ".1f") + "s, search requests left: "
+                + str(search.get("remaining", "?")) + "/" + str(search.get("limit", "?"))
+            )
+        else:
+            lines.append("GitHub: answered with HTTP " + str(response.status_code))
+    except requests.Timeout:
+        lines.append("GitHub: no answer in time (this hosting network may be blocked or slow)")
+    except requests.RequestException as exc:
+        lines.append("GitHub: not reachable (" + type(exc).__name__ + ")")
+    except ValueError:
+        lines.append("GitHub: reachable, but the answer was unreadable")
+    return "\n".join(lines)
+
+
+def fetch_page(request: SearchRequest) -> SearchResult:
+    """Run one GitHub search."""
+    try:
+        response = requests.get(
+            SEARCH_URL, params=build_params(request), headers=HEADERS, timeout=HTTP_TIMEOUT
+        )
+    except requests.Timeout:
+        raise GitHubError("GitHub did not answer in time. Please try again in a moment.")
+    except requests.RequestException:
+        raise GitHubError("I couldn't reach GitHub (network problem). Please try again later.")
+    check_status(response.status_code, response.headers, time.time())
+    try:
+        payload = response.json()
+    except ValueError:
+        raise GitHubError("GitHub returned an unreadable response.")
+    return parse_search_response(payload, request.limit)
+
+
+def run_search(request: SearchRequest):
+    """Search, widening step by step if nothing is found and time allows. Returns (request, result, notes)."""
+    started = time.monotonic()
+    last = None
+    for candidate, note in fallback_requests(request):
+        if last is not None and time.monotonic() - started > TIME_BUDGET_SECONDS / 2:
+            break
+        result = fetch_page(candidate)
+        last = (candidate, result, (note,) if note else ())
+        if result.issues:
+            return last
+    return (request, last[1], ())
+
+
+def respond(ctx: Context, sender: str, text: str, history: list) -> str:
+    """Understand the message, search GitHub and write the reply (cached for two minutes)."""
+    last = SearchRequest.from_dict(load_state(ctx, "last:" + sender))
+    plan = plan_message(text, last)
+    if plan.reply is not None:
+        return plan.reply
+    request = plan.request
+    digest = hashlib.sha1(repr(request.to_dict()).encode("utf-8")).hexdigest()[:16]
+    cache_key = "cache:" + digest
+    cached = load_state(ctx, cache_key)
+    if isinstance(cached, dict) and time.time() - float(cached.get("t", 0)) < CACHE_TTL_SECONDS:
+        save_state(ctx, "last:" + sender, request.to_dict())
+        return str(cached.get("reply", ""))
+    used, result, notes = run_search(request)
+    reply = format_results(used, result, notes)
+    save_state(ctx, "last:" + sender, used.to_dict())
+    save_state(ctx, cache_key, {"t": time.time(), "reply": reply})
+    return reply
