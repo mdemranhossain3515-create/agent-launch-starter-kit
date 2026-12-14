@@ -1,3 +1,0 @@
-
-
-agent.include(chat_proto, publish_manifest=True)
